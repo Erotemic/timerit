@@ -6,8 +6,8 @@ import _thread
 import sys
 import time
 from time import perf_counter_ns as _clock
-from typing import Any
-from collections.abc import Callable, Iterator
+from typing import Any, Protocol, cast
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 
 from .core import Timer, Timerit, _SetDisplayHook, _SetGCState, _std_from_mean
@@ -235,35 +235,44 @@ def _finish_python_inline(sampler: _PythonInlineSampler, bestof: int
     return times, robust, total
 
 
+class _NativeInlineSampler(Protocol):
+    """Operations used internally on the extension's inline sampler."""
+
+    def close(self) -> None: ...
+
+    def samples_ns(self) -> bytes: ...
+
+
 @contextmanager
-def sample_inline(ti: Timerit, backend: str) -> Iterator[Any]:
+def sample_inline(ti: Timerit, backend: str) -> Generator[Any, None, None]:
     n, bestof = _acquire_session(ti, 'sample_inline')
     try:
         native = _get_native(backend)
-        sampler: Any
+        sampler: _PythonInlineSampler | _NativeInlineSampler
         if native is None:
             sampler = _PythonInlineSampler(n)
         else:
             cls = getattr(native, 'InlineSampler', None)
             if not callable(cls) or not callable(getattr(cls, 'close', None)):
                 raise ImportError('incompatible inline sampler; rebuild and install the Rust extension')
-            sampler = cls(n)
+            sampler = cast(_NativeInlineSampler, cls(n))
         with _SetGCState(enable=not ti.disable_gc), _SetDisplayHook():
             try:
                 yield sampler
             finally:
                 # Invalidate retained references before restoring global state.
                 sampler.close()
-        if native is None:
+        if isinstance(sampler, _PythonInlineSampler):
             completed = len(sampler._ns)
-        else:
-            raw = sampler.samples_ns()
-            completed = len(raw) // 8
-        if completed != n:
-            raise RuntimeError(f'incomplete inline sampling session: {completed}/{n} samples')
-        if native is None:
+            if completed != n:
+                raise RuntimeError(f'incomplete inline sampling session: {completed}/{n} samples')
             times, robust, total = _finish_python_inline(sampler, bestof)
         else:
+            assert native is not None
+            raw = sampler.samples_ns()
+            completed = len(raw) // 8
+            if completed != n:
+                raise RuntimeError(f'incomplete inline sampling session: {completed}/{n} samples')
             times, robust, total = native.finish_samples_ns(raw, bestof)
         _publish_samples(ti, times, robust, total, n)
     finally:

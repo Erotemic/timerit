@@ -142,6 +142,72 @@ def test_call_exception_restores_state():
     assert sys.displayhook is orig_hook
 
 
+
+@pytest.mark.parametrize('forward_args', [False, True])
+@pytest.mark.parametrize('error_type', [ValueError, KeyboardInterrupt])
+@pytest.mark.parametrize('gc_enabled', [False, True])
+def test_call_closes_retained_generator(forward_args, error_type, gc_enabled):
+    # Keep the generator alive even on CPython. This reproduces the delayed
+    # finalization that otherwise only shows up reliably on PyPy.
+    retained = []
+
+    class RetainingTimerit(Timerit):
+        def __iter__(self):
+            iterator = super().__iter__()
+            retained.append(iterator)
+            return iterator
+
+    ti = RetainingTimerit(5, verbose=0, disable_gc=gc_enabled)
+    orig_gc = gc.isenabled()
+    orig_hook = sys.displayhook
+    error = error_type('callback')
+    count = 0
+
+    def func(*args, **kwargs):
+        nonlocal count
+        count += 1
+        if count == 3:
+            raise error
+
+    try:
+        (gc.enable if gc_enabled else gc.disable)()
+        with pytest.raises(error_type) as info:
+            if forward_args:
+                ti.call(func, 1, flag=True)
+            else:
+                ti.call(func)
+        assert info.value is error
+        assert ti.n_loops == len(ti.times) == 2
+        assert not ti.measures
+        assert gc.isenabled() == gc_enabled
+        assert sys.displayhook is orig_hook
+        assert len(retained) == 1
+        with pytest.raises(StopIteration):
+            next(retained[0])
+    finally:
+        for iterator in retained:
+            iterator.close()
+        (gc.enable if orig_gc else gc.disable)()
+        sys.displayhook = orig_hook
+
+
+def test_call_with_non_generator_iterator():
+    class Custom(Timerit):
+        def __iter__(self):
+            return iter([Timer()])
+
+    ti = Custom(1, verbose=0)
+    assert ti.call(lambda: None) is ti
+    error = ValueError('callback')
+
+    def func():
+        raise error
+
+    with pytest.raises(ValueError) as info:
+        ti.call(func)
+    assert info.value is error
+
+
 def test_explicit_and_implicit_mixed_with_builtin_timer():
     # Replace the private clock only for deterministic coverage of the existing
     # base-class iterator path; keep the public Timer type and elapsed property.

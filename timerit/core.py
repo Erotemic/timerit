@@ -426,14 +426,23 @@ class Timerit:
             >>> time = Timerit(num=10).call(math.factorial, 50).min()
             >>> assert time > 0
         """
-        if not args and not kwargs:
-            for timer in self:
-                with timer:
-                    func()
-        else:
-            for timer in self:
-                with timer:
-                    func(*args, **kwargs)
+        iterator = iter(self)
+        try:
+            if not args and not kwargs:
+                for timer in iterator:
+                    with timer:
+                        func()
+            else:
+                for timer in iterator:
+                    with timer:
+                        func(*args, **kwargs)
+        except BaseException:
+            # Close the suspended timing generator explicitly: PyPy (and
+            # retained references) need not finalize it at loop exit.
+            from types import GeneratorType
+            if isinstance(iterator, GeneratorType):
+                iterator.close()
+            raise
         return self
 
     def sample_call(self, func: Callable[..., Any], /, *,
