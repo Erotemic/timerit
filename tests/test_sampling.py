@@ -76,6 +76,17 @@ def test_wrong_abi_and_nested_missing_import(monkeypatch, fresh_loader):
         sampling._get_native('auto')
 
 
+def test_reject_full_api_backend(monkeypatch, fresh_loader):
+    # Matching protocol alone is not enough to establish the build contract.
+    old = SimpleNamespace(SAMPLING_ABI=sampling._NATIVE_ABI,
+                          sample_calls_ns=lambda *a: None,
+                          sample_batches_ns=lambda *a: None,
+                          finish_samples_ns=lambda *a: None)
+    monkeypatch.setattr(importlib, 'import_module', lambda name: old)
+    with pytest.raises(ImportError, match='incompatible sampling ABI'):
+        sampling._get_native('rust')
+
+
 def test_unsupported_backend_does_not_import(monkeypatch, fresh_loader):
     monkeypatch.setattr(sampling, '_supports_native', lambda: False)
 
@@ -124,6 +135,7 @@ def backend(request, monkeypatch):
     if name:
         reference = importlib.import_module(name)
         assert reference.SAMPLING_ABI == sampling._NATIVE_ABI
+        assert reference.LIMITED_API == sampling._NATIVE_LIMITED_API
         monkeypatch.setattr(sampling, '_native', reference)
         monkeypatch.setattr(sampling, '_native_error', None)
     else:

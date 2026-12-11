@@ -14,6 +14,7 @@ from .core import Timer, Timerit, _SetDisplayHook, _SetGCState, _std_from_mean
 
 _NATIVE_NAME = 'timerit._timerit_probe_rust'
 _NATIVE_ABI = 2
+_NATIVE_LIMITED_API = 0x030A0000
 # GC and displayhook are shared per interpreter. Fail rather than block
 # if another thread owns an opt-in session; independent same-thread
 # nesting remains supported. The legacy API is not covered by this lock.
@@ -48,6 +49,7 @@ def _get_native(backend: str) -> Any:
             try:
                 module = import_module(_NATIVE_NAME)
                 if (getattr(module, 'SAMPLING_ABI', None) != _NATIVE_ABI or
+                        getattr(module, 'LIMITED_API', None) != _NATIVE_LIMITED_API or
                         not all(callable(getattr(module, name, None)) for name in
                                 ('sample_calls_ns', 'sample_batches_ns',
                                  'finish_samples_ns'))):
