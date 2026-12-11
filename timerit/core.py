@@ -50,7 +50,7 @@ Example:
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from typing import Any
+from typing import Any, ContextManager
 
 import time
 import sys
@@ -276,6 +276,7 @@ class Timerit:
     """
 
     _default_timer_cls = Timer
+    _sampling_active: bool = False
     _default_asciimode = None
     _default_precision = 3
     _default_precision_type = 'f'  # could also be reasonably be 'g' or ''
@@ -384,6 +385,8 @@ class Timerit:
             Timed best=...s, mean=...s for 20!
             >>> _ = ti.reset(measures=True).call(math.factorial, 20)
         """
+        if self._sampling_active:
+            raise RuntimeError('cannot reset Timerit during a sampling session')
         if label:
             self.label = label
         if measures:
@@ -423,10 +426,89 @@ class Timerit:
             >>> time = Timerit(num=10).call(math.factorial, 50).min()
             >>> assert time > 0
         """
-        for timer in self:
-            with timer:
-                func(*args, **kwargs)
+        if not args and not kwargs:
+            for timer in self:
+                with timer:
+                    func()
+        else:
+            for timer in self:
+                with timer:
+                    func(*args, **kwargs)
         return self
+
+    def sample_call(self, func: Callable[..., Any], /, *,
+                    args: tuple[Any, ...] = (),
+                    kwargs: dict[str, Any] | None = None,
+                    backend: str = 'auto', batch: int = 1) -> Timerit:
+        """Measure fixed-count callable samples with deferred bookkeeping.
+
+        This opt-in API differs from :meth:`call`: results are published only
+        after a successful session, replacing any previous ``times`` while
+        retaining measurements for other labels. If a callback raises, the
+        prior measurement state remains intact. Callbacks must not mutate or
+        reuse this Timerit instance during the session.
+
+        Args:
+            func: Callable to execute.
+            args: Positional arguments forwarded to the callable.
+            kwargs: Keyword arguments forwarded to the callable.
+            backend: 'python', 'rust', or 'auto' (use Rust when available).
+                Native loading is lazy; an absent native extension falls back
+                to Python only in auto mode. Broken extensions raise errors.
+            batch: Calls per measured interval. Defaults to one. Each entry
+                in ``times`` is the total duration of one batch in seconds,
+                and ``n_loops`` counts batches, not individual calls. Divide
+                per-loop statistics by batch for a per-call average.
+
+        Requires positive integer ``num`` and ``bestof``, the base Timerit
+        class, and default nanosecond timers/statistics. Adaptive duration and
+        custom timers are supported by the legacy API instead. The arguments
+        are bound once outside the measured intervals; dispatch through the
+        bound callable is included in the measured time. No extra calls or
+        overhead subtraction are performed. GC/displayhook state is restored
+        even on exceptions. As with call(), avoid overlapping sessions in
+        multiple threads (GC and displayhook are process-global).
+
+        Example:
+            >>> from timerit import Timerit
+            >>> ti = Timerit(num=10).sample_call(lambda: None, backend='python')
+            >>> assert len(ti.times) == 10
+            >>> assert ti.mean() >= 0
+        """
+        from ._sampling import sample_call
+        return sample_call(self, func, args, kwargs, backend, batch)
+
+    def sample_inline(self, *, backend: str = 'auto'
+                      ) -> ContextManager[Iterator[ContextManager[Any]]]:
+        """Scope a fixed-count, explicit inline sampling session.
+
+        Use exactly one ``with timer:`` block for every iteration, with
+        arbitrary setup and cleanup outside that block. The yielded timer
+        is a reusable context manager, not a legacy :class:`Timer`.
+        Complete all ``num`` samples before leaving the outer scope.
+        Normal early exit raises RuntimeError and publishes no results;
+        exceptions propagate without publishing partial samples. The prior
+        measurement state remains visible until successful scope exit.
+        The outer scope restores GC/displayhook state even on early exits,
+        and the sampler cannot be reused after that scope exits.
+
+        Backend selection and supported configurations match
+        :meth:`sample_call`. No implicit timing, automatic batching, or
+        duration-based iteration is provided. Do not mutate or reuse this
+        Timerit during the session. Independent nested sessions are allowed;
+        overlapping sessions in multiple threads are not supported.
+
+        Example:
+            >>> from timerit import Timerit
+            >>> ti = Timerit(num=10)
+            >>> with ti.sample_inline(backend='python') as sampler:
+            ...     for timer in sampler:
+            ...         with timer:
+            ...             pass
+            >>> assert len(ti.times) == 10
+        """
+        from ._sampling import sample_inline
+        return sample_inline(self, backend)
 
     def __iter__(self) -> Iterator[Timer]:
         """
@@ -435,6 +517,8 @@ class Timerit:
                 a timer context manager which can optionally be used to
                 localize the timed part of each iteration.
         """
+        if self._sampling_active:
+            raise RuntimeError('cannot iterate Timerit during a sampling session')
         if self.verbose >= 3:
             print(self._status_line())
 
@@ -443,6 +527,11 @@ class Timerit:
 
         bg_timer = self._bg_timer
         fg_timer = self._fg_timer
+        # The built-in elapsed property is a pure conversion. Custom timers
+        # retain the original access pattern (including a second read).
+        read_elapsed_once = (
+            type(fg_timer) is Timer and Timer.elapsed is _BASE_TIMER_ELAPSED
+        )
 
         # Optionally disable the garbage collector while timing.
         with _SetGCState(enable=not self.disable_gc), _SetDisplayHook():
@@ -471,8 +560,9 @@ class Timerit:
                 yield fg_timer
                 bg_time = bg_timer.toc()
                 # Check if the fg_timer object was used, but fallback on bg_timer
-                if fg_timer.elapsed >= 0:
-                    block_time = fg_timer.elapsed  # higher precision?
+                fg_time = fg_timer.elapsed
+                if fg_time >= 0:
+                    block_time = fg_time if read_elapsed_once else fg_timer.elapsed
                 else:
                     block_time = bg_time  # lower precision?
                 # record timings
@@ -495,11 +585,37 @@ class Timerit:
         Saves the current time measurements for the current labels.
         """
         measures = self.measures
-        measures['mean'][self.label] = self.mean()
-        measures['min'][self.label] = self.min()
-        measures['mean-std'][self.label] = self.mean() - self.std()
-        measures['mean+std'][self.label] = self.mean() + self.std()
+        if self._uses_default_statistics():
+            # Compute the robust groups once per report. Do not retain a cache:
+            # times and bestof are public mutable attributes.
+            times = self.robust_times()
+            mean = sum(times) / len(times)
+            measures['mean'][self.label] = mean
+            measures['min'][self.label] = self.min()
+            std = _std_from_mean(times, mean)
+            measures['mean-std'][self.label] = mean - std
+            measures['mean+std'][self.label] = mean + std
+        else:
+            # Preserve dispatch and evaluation order for custom statistics.
+            measures['mean'][self.label] = self.mean()
+            measures['min'][self.label] = self.min()
+            measures['mean-std'][self.label] = self.mean() - self.std()
+            measures['mean+std'][self.label] = self.mean() + self.std()
         return measures
+
+    def _uses_default_statistics(self) -> bool:
+        # Only optimize the base class with its original statistic methods and
+        # ordinary list/integer inputs. Subclasses and instance/class-level
+        # method overrides retain the legacy dispatch path.
+        return (
+            type(self) is Timerit
+            and type(self.times) is list
+            and type(self.bestof) is int
+            and self.bestof > 0
+            and (Timerit.mean, Timerit.min, Timerit.std, Timerit.robust_times)
+            == _BASE_STAT_METHODS
+            and not _STAT_METHOD_NAMES.intersection(self.__dict__)
+        )
 
     def robust_times(self) -> list[float]:
         """
@@ -508,6 +624,11 @@ class Timerit:
         Returns:
             List[float]: The measured times reduced by bestof sampling.
         """
+        if (type(self.bestof) is int and self.bestof == 1
+                and type(self.times) is list):
+            # The minimum of every singleton is the element itself. Return a
+            # fresh list, as for larger groups.
+            return self.times.copy()
         chunk_iter = _chunks(self.times, self.bestof)
         times = list(map(min, chunk_iter))
         return times
@@ -678,11 +799,9 @@ class Timerit:
             >>> self.call(math.factorial, 50)
             >>> assert self.std() >= 0
         """
-        import math
         times = self.robust_times()
         mean = sum(times) / len(times)
-        std = math.sqrt(sum((t - mean) ** 2 for t in times) / len(times))
-        return std
+        return _std_from_mean(times, mean)
 
     def _seconds_str(self) -> str:
         """
@@ -696,14 +815,20 @@ class Timerit:
             >>> print(self._seconds_str())  # xdoctest: +IGNORE_WANT
             'best=3.423 µs, ave=3.451 ± 0.027 µs'
         """
-        mean = self.mean()
+        times: list[float] | None
+        if self._uses_default_statistics():
+            times = self.robust_times()
+            mean = sum(times) / len(times)
+        else:
+            times = None
+            mean = self.mean()
         unit, mag = _choose_unit(mean, self.unit, self._asciimode)
 
         unit_min = self.min() / mag
         unit_mean = mean / mag
 
         # Is showing the std useful? It probably doesn't hurt.
-        std = self.std()
+        std = self.std() if times is None else _std_from_mean(times, mean)
         unit_std = std / mag
         pm = _trychar('±', '+-', self._asciimode)
         fmtstr = ('best={min:.{pr1}{t}} {unit}, '
@@ -869,6 +994,18 @@ class Timerit:
                 time per loop: best=...s, mean=...s
         """
         print(self.report(verbose=verbose))
+
+
+# Keep the original descriptors/functions for the compatibility guards.
+_BASE_TIMER_ELAPSED = Timer.elapsed
+_BASE_STAT_METHODS = (Timerit.mean, Timerit.min, Timerit.std, Timerit.robust_times)
+_STAT_METHOD_NAMES = frozenset(('mean', 'min', 'std', 'robust_times'))
+
+
+def _std_from_mean(times: list[float], mean: float) -> float:
+    # Keep Python's existing population-variance and summation semantics.
+    import math
+    return math.sqrt(sum((t - mean) ** 2 for t in times) / len(times))
 
 
 class _SetGCState(object):

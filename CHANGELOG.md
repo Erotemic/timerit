@@ -7,6 +7,24 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## Version 1.2.1 - Unreleased
 
+### Added
+
+* Experimental scoped `Timerit.sample_inline()` for fixed-count explicit
+  timing, with deferred results and optional lazy native acceleration.
+* Experimental opt-in `Timerit.sample_call()` with deferred results, explicit
+  batching and lazy backend selection; the legacy API remains unchanged.
+  Rust acceleration currently requires a local development build.
+
+### Changed
+
+* Reject overlapping opt-in sampling sessions across threads and harden the
+  development native ABI and timestamp conversion.
+* Reduce repeated best-of grouping and statistics calculations in measurement
+  recording and human-readable reports. Preserve custom statistic dispatch.
+* Avoid a redundant foreground elapsed conversion for the built-in Timer and
+  use direct no-argument calls in `Timerit.call()`.
+* Optimize singleton best-of groups without changing their public list result.
+
 
 ## Version 1.2.0 - Released 2026-09-19
 
